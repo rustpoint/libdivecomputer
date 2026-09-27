@@ -54,6 +54,9 @@
 #define NAK 0x15
 
 #define MAXRETRIES 3
+#define MAXREQUESTS 3
+
+#define LATE_DATA_TIMEOUT 300
 
 #define MAXPACKET 256
 
@@ -251,7 +254,7 @@ error_exit:
 }
 
 static dc_status_t
-halcyon_symbios_download (halcyon_symbios_device_t *device, dc_event_progress_t *progress, unsigned char request, const unsigned char data[], unsigned int size, unsigned char block, dc_buffer_t *buffer, unsigned int *errorcode)
+halcyon_symbios_download_once (halcyon_symbios_device_t *device, dc_event_progress_t *progress, unsigned char request, const unsigned char data[], unsigned int size, unsigned char block, dc_buffer_t *buffer, unsigned int *errorcode)
 {
 	dc_status_t status = DC_STATUS_SUCCESS;
 	dc_device_t *abstract = (dc_device_t *) device;
@@ -294,10 +297,29 @@ halcyon_symbios_download (halcyon_symbios_device_t *device, dc_event_progress_t 
 		unsigned int len = 0;
 		unsigned char payload[2 + SZ_BLOCK] = {0};
 		unsigned int nretries = 0;
-		while ((status = halcyon_symbios_recv (device, block, payload, sizeof(payload), &len, NULL)) != DC_STATUS_SUCCESS) {
+		unsigned int nakcode = 0;
+		while ((status = halcyon_symbios_recv (device, block, payload, sizeof(payload), &len, &nakcode)) != DC_STATUS_SUCCESS) {
 			// Abort if the error is fatal.
 			if (status != DC_STATUS_PROTOCOL && status != DC_STATUS_TIMEOUT) {
 				ERROR (abstract->context, "Failed to receive the answer.");
+				goto error_exit;
+			}
+
+			// The device timed out waiting for the host and dropped the
+			// transfer. A NAK cannot resume a transfer the device no
+			// longer has, so give up on it and let the caller re-send
+			// the original request.
+			if (nakcode == (ERR_TIMEOUT | ERR_BASE)) {
+				WARNING (abstract->context, "The device abandoned the transfer.");
+				status = DC_STATUS_TIMEOUT;
+				goto error_exit;
+			}
+
+			// A re-transmission request already went unanswered. The
+			// device is not sending this transfer any more, so another
+			// NAK only waits out another timeout.
+			if (status == DC_STATUS_TIMEOUT && nretries > 0) {
+				WARNING (abstract->context, "The re-transmission request went unanswered.");
 				goto error_exit;
 			}
 
@@ -390,6 +412,89 @@ halcyon_symbios_download (halcyon_symbios_device_t *device, dc_event_progress_t 
 	}
 
 error_exit:
+	if (errorcode) {
+		*errorcode = errcode;
+	}
+	return status;
+}
+
+/*
+ * Whether a failed transfer is worth starting again with a fresh request.
+ *
+ * Only a timeout or a protocol error qualifies: the device went silent, sent
+ * something unexpected, or dropped the transfer. A definite answer to the
+ * request itself (the file does not exist, the command is not understood)
+ * will not change on a second attempt.
+ */
+static int
+halcyon_symbios_is_rerequestable (dc_status_t status, unsigned int errcode)
+{
+	if (status != DC_STATUS_TIMEOUT && status != DC_STATUS_PROTOCOL)
+		return 0;
+
+	if (errcode & ERR_BASE) {
+		unsigned int code = errcode & ~ERR_BASE;
+		return code == ERR_CRC || code == ERR_TIMEOUT || code == ERR_UNKNOWN;
+	}
+
+	return 1;
+}
+
+/*
+ * Download one logbook or dive, re-sending the original request when a
+ * transfer stalls.
+ *
+ * The Symbios has been observed to ignore a host NAK after it has timed out
+ * itself (it reports ERR_TIMEOUT and then stays silent), and to send an
+ * unexpected packet in answer to a request. In both cases a re-transmission
+ * request never recovers, but a fresh request starts a new transfer.
+ */
+static dc_status_t
+halcyon_symbios_download (halcyon_symbios_device_t *device, dc_event_progress_t *progress, unsigned char request, const unsigned char data[], unsigned int size, unsigned char block, dc_buffer_t *buffer, unsigned int *errorcode)
+{
+	dc_status_t status = DC_STATUS_SUCCESS;
+	dc_device_t *abstract = (dc_device_t *) device;
+	unsigned int errcode = 0;
+
+	const unsigned int initial = progress ? progress->current : 0;
+
+	unsigned int nrequests = 0;
+	while (1) {
+		errcode = 0;
+		status = halcyon_symbios_download_once (device, progress, request, data, size, block, buffer, &errcode);
+		if (status == DC_STATUS_SUCCESS || !halcyon_symbios_is_rerequestable (status, errcode))
+			break;
+
+		// Abort if the maximum number of requests is reached.
+		if (nrequests++ >= MAXREQUESTS) {
+			ERROR (abstract->context, "Reached the maximum number of requests.");
+			break;
+		}
+
+		WARNING (abstract->context, "Re-sending the request (attempt %u of %u).", nrequests, MAXREQUESTS);
+
+		// Give a late packet from the abandoned transfer time to arrive,
+		// then discard it so it cannot be read as the answer to the new
+		// request.
+		status = dc_iostream_poll (device->iostream, LATE_DATA_TIMEOUT);
+		if (status != DC_STATUS_SUCCESS && status != DC_STATUS_TIMEOUT) {
+			ERROR (abstract->context, "Failed to wait for late data.");
+			break;
+		}
+
+		status = dc_iostream_purge (device->iostream, DC_DIRECTION_INPUT);
+		if (status != DC_STATUS_SUCCESS) {
+			ERROR (abstract->context, "Failed to purge late data.");
+			break;
+		}
+
+		// Restart the progress for this transfer.
+		if (progress) {
+			progress->current = initial;
+			device_event_emit (abstract, DC_EVENT_PROGRESS, progress);
+		}
+	}
+
 	if (errorcode) {
 		*errorcode = errcode;
 	}
