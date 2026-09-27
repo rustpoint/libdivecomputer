@@ -58,6 +58,9 @@
 
 #define LATE_DATA_TIMEOUT 300
 
+#define MAXDRAIN 8
+#define DRAIN_TIMEOUT 300
+
 #define MAXPACKET 256
 
 #define SZ_BLOCK   200
@@ -419,6 +422,53 @@ error_exit:
 }
 
 /*
+ * Read and log any packet the device sends without being asked.
+ *
+ * The Symbios has been observed to send a CRC-correct packet with command
+ * byte 0x90, which answers no command the driver sends, right around the
+ * logbook request. Read as the answer to that request, it fails the whole
+ * download. Draining first keeps it out of the way and leaves a record of
+ * what it contained.
+ *
+ * Needs a transport that implements poll and get_available. Without them,
+ * get_available reports nothing and this returns at once.
+ */
+static dc_status_t
+halcyon_symbios_drain (halcyon_symbios_device_t *device)
+{
+	dc_status_t status = DC_STATUS_SUCCESS;
+	dc_device_t *abstract = (dc_device_t *) device;
+
+	for (unsigned int i = 0; i < MAXDRAIN; ++i) {
+		status = dc_iostream_poll (device->iostream, DRAIN_TIMEOUT);
+		if (status == DC_STATUS_TIMEOUT)
+			return DC_STATUS_SUCCESS;
+		if (status != DC_STATUS_SUCCESS)
+			return status;
+
+		size_t available = 0;
+		status = dc_iostream_get_available (device->iostream, &available);
+		if (status != DC_STATUS_SUCCESS)
+			return status;
+		if (available == 0)
+			return DC_STATUS_SUCCESS;
+
+		unsigned char packet[2 + MAXPACKET + 1] = {0};
+		size_t len = 0;
+		status = dc_iostream_read (device->iostream, packet, sizeof(packet), &len);
+		if (status != DC_STATUS_SUCCESS)
+			return status;
+
+		if (len) {
+			WARNING (abstract->context, "Discarded an unsolicited packet (command byte %02x, " DC_PRINTF_SIZE " bytes).", packet[0], len);
+			HEXDUMP (abstract->context, DC_LOGLEVEL_WARNING, "Unsolicited", packet, len);
+		}
+	}
+
+	return DC_STATUS_SUCCESS;
+}
+
+/*
  * Whether a failed transfer is worth starting again with a fresh request.
  *
  * Only a timeout or a protocol error qualifies: the device went silent, sent
@@ -612,6 +662,13 @@ halcyon_symbios_device_foreach (dc_device_t *abstract, dc_dive_callback_t callba
 	if (logbook == NULL || dive == NULL) {
 		ERROR (abstract->context, "Failed to allocate memory.");
 		status = DC_STATUS_NOMEMORY;
+		goto error_free;
+	}
+
+	// Clear any unsolicited packet before the logbook request.
+	status = halcyon_symbios_drain (device);
+	if (status != DC_STATUS_SUCCESS) {
+		ERROR (abstract->context, "Failed to drain unsolicited data.");
 		goto error_free;
 	}
 
