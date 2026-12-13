@@ -775,6 +775,11 @@ static void sample_event_notify_value(const struct type_desc *desc, struct sampl
 		deco = DC_DECO_DEEPSTOP;
 	}
 	if (deco != DC_DECO_NDL) {
+		// Report the current sample's deco state before the
+		// notification resets it, or that sample has none.
+		if (info->time) {
+			sample_deco (info);
+		}
 		if (value) {
 			info->deco_state |= 1 << deco;
 		} else {
